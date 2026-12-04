@@ -9,4 +9,7 @@ assert.equal(count('![配图][image]\n\n[image]: resources/photo.png\n\n<!-- 隐
 assert.equal(count('# A B\n\n```js\nconst x = 1;\n```\n\n| 项目 | 值 |\n| --- | --- |\n| 苹果 | 2 |'), 17);
 assert.equal(count('中文 😀\n&amp;'), 4);
 assert.equal(count(''), 0);
+const analyzed = count.analyze(`# 标题\n正文。\n![](data:image/png;base64,${payload})\n![[图.png]]\nATLASB64TOKEN`);
+assert.equal(analyzed.chars, 18);
+assert.deepEqual(analyzed.coverSources, [`data:image/png;base64,${payload}`, '图.png']);
 console.log('PASS: visible text counts exclude metadata, image payloads, URLs, markup and whitespace; retain code, tables and Unicode');

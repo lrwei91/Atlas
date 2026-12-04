@@ -15,6 +15,7 @@
 - **游客示例**：登录页可直接进入游客会话，只读浏览一份内置示例内容，与本机主库完全隔离
 - **图片与视频**：支持 Markdown、HTML、`[[双链]]` 三种写法，含本地视频 Range 分段播放与封面
 - **移动端**：独立窄屏布局，含侧栏抽屉、日历、底部 tab 与边缘滑动返回
+- **iOS 客户端**：原生外壳复用同一套正文渲染，支持聚焦搜索、快捷指令、离线阅读与深链。见 [iOS 客户端](ios/README.md)；把 Web 服务做成原生外壳的通用实践见 [iOS 实操手册](docs/ios-app-playbook.md)
 - **PWA**：提供 `apple-touch-icon`，可添加到 iOS 主屏
 - **只读 MCP**：多个 AI Agent 共用知识库，支持目录授权、关键词检索、章节分页读取和引用附件访问
 
@@ -60,8 +61,8 @@ npm start
 | `install-cloudflare.py` | 将 Cloudflare Tunnel 注册为独立 LaunchAgent |
 | `install-tunnel.py` | SSH 反向隧道备用方案 |
 | `Caddyfile` | Caddy 反向代理示例（HTTPS + HSTS） |
-| `atlas.service`、`atlas.env.example` | Linux 服务与环境变量模板 |
-| `atlas-sync.service` | 独立双向同步服务模板 |
+| `atlas-web.service`、`atlas.env.example` | Linux 服务与环境变量模板 |
+| `atlas-vault-sync.service` | 独立双向同步服务模板 |
 | `Caddyfile.server` | 服务器本地 Atlas 的 HTTPS 代理模板 |
 
 服务器部署与双向同步见 [Linux 迁移说明](docs/linux-migration.md)。当前公网入口为 `https://note.lrwei91.cn`，运行于已完成备案接入的火山云服务器。原 `.online` 入口仅保留历史兼容用途，Web 和 iOS 使用 `.cn` 正式入口。

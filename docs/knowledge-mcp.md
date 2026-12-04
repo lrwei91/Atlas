@@ -4,7 +4,7 @@ Atlas 网页与独立 MCP 进程共用 `knowledge.js` 的检索实现、`documen
 
 ## 状态与边界
 
-- 当前服务为 `atlas-knowledge-mcp.service`，源码位于 `/opt/personal-mcp/note`，正式端点为 `https://mcp.lrwei91.cn/note`。历史部署快照见 [2026-10-17 验收记录](mcp-deployment-2026-10-17.md)。
+- 当前服务为 `mcp-note.service`，源码位于 `/opt/personal-mcp/note`，正式端点为 `https://mcp.lrwei91.cn/note`。历史部署快照见 [2026-10-17 验收记录](mcp-deployment-2026-10-17.md)。
 - 已实现 Streamable HTTP：`POST /note`，无状态 JSON 响应，使用官方 TypeScript SDK。认证后的 GET/DELETE 返回 405，不提供旧版独立 SSE 端点。
 - 四个只读工具，无写入、删除、命令执行、外部 URL 抓取或跨库路径入口。
 - 使用独立客户端 Bearer Token；服务只保存 Token 的 SHA-256。仅支持能主动设置 Authorization 请求头的客户端，尚未实现 OAuth、自动授权发现和网页登录流程。
@@ -39,7 +39,7 @@ Atlas 网页与独立 MCP 进程共用 `knowledge.js` 的检索实现、`documen
 - 每客户端每分钟最多 120 个 POST 请求，同时最多 8 个请求；初始化也计入。限额在进程重启后重置，未认证请求的限速应由私有网络或部署入口补充。
 - 请求体最多 64 KiB；仅 `/healthz` 无需认证，返回存活状态，不披露文件或同步信息。
 - 服务只绑定 `127.0.0.1`。Host 必须在允许列表；携带 Origin 的请求必须匹配显式允许列表。不接受 URL 查询参数传 Token，也不设置通配 CORS。
-- 正式 `.cn` 入口直接经火山云 nginx；旧 `.online` 兼容入口仍可能受到既有 Cloudflare WAF 检查。优先使用 `.cn` 和 Authorization 请求头。
+- 正式 `.cn` 入口直接经火山云 nginx；旧 `.online` MCP 入口和 Cloudflare 隧道已于 2026-10-31 退役。客户端使用 `.cn` 和 Authorization 请求头。
 
 ## 本地检查
 
@@ -74,8 +74,8 @@ ATLAS_MCP_URL=https://approved-host.example.com/note node mcp-check.js
 
 1. 确认现有 Atlas 服务器上的路径、运行时、同步状态和批准开放的目录；核对实际部署账号和运行环境。
 2. 为客户端配置独立凭据，并保存受保护的客户端文件；不复用网页管理员会话。
-3. 当前服务使用服务器 `/etc/systemd/system/atlas-knowledge-mcp.service`；本仓库 deploy 文件为可选模板。Codex/Muse 的原只读凭据保持只读；已有写客户端沿用原权限，沙箱按用户批准使用单一 vault 挂载，resources 仍只读。
-4. 正式 `.cn` 入口由火山云 nginx 提供 HTTPS，代理到 loopback 14322；旧 `mcp.lrwei91.online/note` 通过现有 Cloudflare 隧道和云端兼容代理保留，供旧客户端使用，两者 Token 不变。`deploy/Caddyfile.mcp.example` 是可选模板，当前未安装 Caddy。
+3. 当前服务使用服务器 `/etc/systemd/system/mcp-note.service`；本仓库 deploy 文件为可选模板。Codex/Muse 的原只读凭据保持只读；已有写客户端沿用原权限，沙箱按用户批准使用单一 vault 挂载，resources 仍只读。
+4. 正式 `.cn` 入口由火山云 nginx 提供 HTTPS，代理到 loopback 14322；旧 `mcp.lrwei91.online/note` 和 4321/4322 回环兼容代理已退役，仅使用 `.cn` 入口；当前客户端 Token 保持不变。`deploy/Caddyfile.mcp.example` 是可选模板，当前未安装 Caddy。
 5. 将正式主机名加入 `ATLAS_MCP_ALLOWED_HOSTS`。不要通过允许任意 Host/Origin 来绕过验证，也不要开放 4320 到公网。
 6. 客户端配置 Streamable HTTP，URL 为正式 `/note`，认证请求头为 `Authorization: Bearer <该客户端自己的 Token>`。Muse 可参考既有 V9 接入界面，但需要实际验证读取、图片及响应大小兼容性。
 7. Codex 支持以环境变量提供 Bearer Token，其他设备可以采用以下配置示意；当前 Mac 使用 `http_headers_helper`，已连接，不需要把 Token 写入此配置：

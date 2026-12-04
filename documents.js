@@ -4,6 +4,7 @@ const path = require('path');
 const { JSDOM } = require('jsdom');
 const marked = require('./public/vendor/marked.min.js');
 const reader = require('./public/reader.js');
+const textCount = require('./text-count');
 const versionOf = require('./document-version');
 module.exports = function(vault, safeResolve, noteCache = require('./note-cache')()) {
   vault = fs.realpathSync(vault);
@@ -47,12 +48,7 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
     });
   }
   function coverSources(content) {
-    const html = marked.parse(reader.prepare(content));
-    if (!/<img[\s>]/i.test(html)) return [];
-    const dom = new JSDOM(html);
-    try {
-      return [...dom.window.document.querySelectorAll('img[src]')].map(img => img.getAttribute('src'));
-    } finally { dom.window.close(); }
+    return textCount.analyze(content, { needCovers: true }).coverSources;
   }
   function resolveLink(href, rel, getNotes) {
     let raw = href;

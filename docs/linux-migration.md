@@ -22,7 +22,7 @@ Syncthing 位于 `/usr/local/bin/syncthing`；安装时必须按服务器实际�
 为 Caddy 服务设置 `ATLAS_DOMAIN=note.lrwei91.cn`，Atlas 的环境变量使用
 `deploy/atlas.env.example` 中相同的 HTTPS 地址。
 
-`atlas.service` 在启动前要求已有管理员文件，防止数据没迁完就开放首次初始化。
+`atlas-web.service` 在启动前要求已有管理员文件，防止数据没迁完就开放首次初始化。
 管理员状态文件通过受保护的 SSH 通道复制，内容不得进入终端输出或仓库。
 分享状态为空，分享仅由 Atlas 服务器提供，不复制 GitHub 凭据。
 会话不持久化，迁移后需重新登录。
@@ -72,8 +72,8 @@ GUI/API 和同步协议仅监听回环地址，通过 SSH 转发连接；服务�
 `http://127.0.0.1:4318/login`；这个地址生成的分享链接只能用于本机私有验证，
 不能作为公网分享链接。备案完成后，再将运行时地址改成目标 HTTPS 域名并重启服务。
 
-本机独立 LaunchAgent：`com.lrwei91.atlas-server-access` 负责 SSH 转发，
-`com.lrwei91.atlas-sync` 负责同步。SSH 配置与专用密钥放在 `~/.ssh/`，
+本机独立 LaunchAgent：`com.lrwei91.atlas-cloud-tunnel` 负责 SSH 转发，
+`com.lrwei91.atlas-vault-sync` 负责同步。SSH 配置与专用密钥放在 `~/.ssh/`，
 避免 macOS 后台 SSH 进程读取 Documents 内的配置被隐私权限阻断。
 
 ## 来源
@@ -82,3 +82,7 @@ GUI/API 和同步协议仅监听回环地址，通过 SSH 转发连接；服务�
 - [Syncthing 文件版本保留](https://docs.syncthing.net/users/versioning.html)
 - [Syncthing 防火墙](https://docs.syncthing.net/users/firewall.html)
 - [火山引擎备案云资源要求](https://docs.volcengine.com/docs/Record/Preparingtofilecloudresources?lang=zh)
+
+### 2026-10-31 运行标识与退役状态
+
+云端实际单元为 `atlas-web.service`、`atlas-vault-sync.service`、`mcp-note.service`；旧单元名保留 systemd 兼容别名，指向同一实例。本机同步为 `com.lrwei91.atlas-vault-sync`，SSH 私有链路为 `com.lrwei91.atlas-cloud-tunnel`。旧 Cloudflare 隧道已退役，正式 Web 与 MCP 使用已备案的 `.cn` 直连入口；SSH 仍承担私有 Syncthing 与管理端口，继续保留。以上历史迁移步骤中保留旧隧道的安排不再适用于当前运行状态。

@@ -112,7 +112,13 @@ function relToNotes(full) { return path.relative(NOTES, full).split(path.sep).jo
 /* 卡片封面：正文首张有效图片优先；正文完全没有图片时才使用元数据封面。 */
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
 const INLINE_IMAGE = /^data:image\/(?:png|jpeg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/]+={0,2}$/i;
-function coverFrom(content, rel, resolveImage = documents.createImageResolver(), entry = {}) {
+const cardMetaCache = new Map();
+
+function fileCacheKey(st) {
+  return [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':');
+}
+
+function coverCandidatesFrom(content, bodyCandidates) {
   const source = reader.body(content);
   const frontmatter = content.slice(0, content.length - source.length);
   const coverField = frontmatter.match(/^cover:[ \t]*(.*)$/m);
@@ -130,9 +136,14 @@ function coverFrom(content, rel, resolveImage = documents.createImageResolver(),
   // 支持 cover 字段写成 [[路径]] 或 [[路径|别名]]，与正文双链语法一致
   explicitCover = explicitCover.replace(/^!?\[\[([^\]|]+)(?:\|[^\]]*)?\]\]$/, '$1');
   const embeddedCover = frontmatter.match(/!\[[^\]\r\n]*\]\((data:image\/(?:png|jpeg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/]+={0,2})\)/i);
-  const bodyCandidates = entry.coverSources || (entry.coverSources = documents.coverSources(content));
   // Broken original-image references must not silently become generated covers.
-  const candidates = (bodyCandidates.length ? bodyCandidates : [explicitCover, embeddedCover?.[1]]).filter(Boolean);
+  const managedCover = /^resources\/covers\/[a-f0-9]{16}\/[a-f0-9]{64}\.jpg$/.test(explicitCover);
+  return (managedCover ? [explicitCover] : bodyCandidates.length ? bodyCandidates : [explicitCover, embeddedCover?.[1]]).filter(Boolean);
+}
+
+function coverFrom(content, rel, resolveImage = documents.createImageResolver(), entry = {}) {
+  const bodyCandidates = entry.coverSources || (entry.coverSources = documents.coverSources(content));
+  const candidates = coverCandidatesFrom(content, bodyCandidates);
   for (const raw of candidates) {
     if (INLINE_IMAGE.test(raw)) return raw;
     if (/^https?:\/\//i.test(raw)) return raw;
@@ -143,26 +154,65 @@ function coverFrom(content, rel, resolveImage = documents.createImageResolver(),
   return null;
 }
 
-function cardDetails(entry, rel, resolveImage) {
-  if (!entry.card) {
-    const body = reader.body(entry.content);
-    entry.card = {
-      title: ((body.match(/^#\s+(.+)$/m) || [])[1] || path.basename(rel, '.md')).trim().slice(0, 80),
-      excerpt: excerptFrom(entry.content), chars: textCount(entry.content),
-    };
+// 卡片元数据独立于全文 noteCache 缓存：不含正文和 base64 原图，全库仅占几百 KB，
+// 避免全文缓存超过 64MB 时反复 LRU 击穿并重跑全库解析。
+function readCardMeta(full, rel, st) {
+  const key = fileCacheKey(st);
+  const hit = cardMetaCache.get(full);
+  if (hit?.key === key) return hit;
+
+  const content = fs.readFileSync(full, 'utf8');
+  const body = reader.body(content);
+  const { chars, coverSources: bodyCandidates } = textCount.analyze(content, { needCovers: true });
+  const rawCandidates = coverCandidatesFrom(content, bodyCandidates);
+  const coverCandidates = [];
+  for (const raw of rawCandidates) {
+    if (INLINE_IMAGE.test(raw)) {
+      coverCandidates.push({
+        type: 'inline',
+        dimensions: imageSize(Buffer.from(raw.split(',')[1], 'base64')),
+      });
+      break;
+    }
+    if (/^https?:\/\//i.test(raw)) {
+      coverCandidates.push({ type: 'url', value: raw });
+      break;
+    }
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw) && !/^file:\/\//i.test(raw)) continue;
+    coverCandidates.push({ type: 'file', value: raw });
   }
-  // Resolve against live files, so deletion/addition cannot leave a cached fallback in charge.
-  const cover = coverFrom(entry.content, rel, resolveImage, entry);
-  let dimensions = {};
-  if (cover?.startsWith('data:')) {
-    if (entry.coverDimensions?.source !== cover) entry.coverDimensions = { source: cover, value: imageSize(Buffer.from(cover.split(',')[1], 'base64')) };
-    dimensions = entry.coverDimensions.value;
-  } else delete entry.coverDimensions;
-  return {
-    ...entry.card,
-    cover: cover?.startsWith('data:') ? '/api/cover?path=' + encodeURIComponent(rel) : cover,
-    ...dimensions,
+  const meta = {
+    key,
+    card: {
+      title: ((body.match(/^#\s+(.+)$/m) || [])[1] || path.basename(rel, '.md')).trim().slice(0, 80),
+      excerpt: excerptFrom(content),
+      chars,
+    },
+    coverCandidates,
   };
+  cardMetaCache.set(full, meta);
+  return meta;
+}
+
+function cardDetails(meta, rel, resolveImage) {
+  // Resolve against live files, so deletion/addition cannot leave a cached fallback in charge.
+  for (const candidate of meta.coverCandidates) {
+    if (candidate.type === 'inline') {
+      return {
+        ...meta.card,
+        cover: '/api/cover?path=' + encodeURIComponent(rel),
+        ...candidate.dimensions,
+      };
+    }
+    if (candidate.type === 'url') {
+      return { ...meta.card, cover: candidate.value };
+    }
+    const target = resolveImage(candidate.value, rel);
+    if (target && IMAGE_EXT.test(target)) {
+      return { ...meta.card, cover: '/files/' + target.split('/').map(encodeURIComponent).join('/') };
+    }
+  }
+  return { ...meta.card, cover: null };
 }
 
 /* ---------- 封面缩略图 ---------- */
@@ -171,7 +221,11 @@ function cardDetails(entry, rel, resolveImage) {
 let sharpLib;
 function loadSharp() {
   if (sharpLib === undefined) {
-    try { sharpLib = require('sharp'); } catch { sharpLib = null; }
+    try {
+      sharpLib = require(process.env.ATLAS_SHARP_MODULE || 'sharp');
+      sharpLib.concurrency(1);
+      sharpLib.cache({ memory: 16, files: 0, items: 50 });
+    } catch { sharpLib = null; }
   }
   return sharpLib;
 }
@@ -181,7 +235,9 @@ let thumbBytes = 0;
 const THUMB_MAX_BYTES = 64 * 1024 * 1024;
 /// 缩略图落盘目录：内存条目会被 LRU 淘汰，服务重启更是一扫而空，
 /// 落盘之后第一次请求也能直接命中文件，省掉 base64 解码与 sharp 缩放。
-const THUMB_DIR = path.join(__dirname, '.local', 'thumbs');
+const THUMB_DIR = path.resolve(process.env.ATLAS_THUMB_DIR || path.join(__dirname, '.local', 'thumbs'));
+const THUMB_DISK_MAX_BYTES = 256 * 1024 * 1024;
+let thumbWrites = 0;
 
 function thumbDiskPath(key) {
   const digest = crypto.createHash('sha256').update(key).digest('hex');
@@ -189,6 +245,8 @@ function thumbDiskPath(key) {
 }
 
 function cacheThumb(key, body) {
+  if (thumbCache.has(key)) thumbBytes -= thumbCache.get(key).body.length;
+  thumbCache.delete(key);
   thumbCache.set(key, { body });
   thumbBytes += body.length;
   while (thumbBytes > THUMB_MAX_BYTES && thumbCache.size > 1) {
@@ -198,10 +256,31 @@ function cacheThumb(key, body) {
   }
 }
 
+function pruneThumbDisk() {
+  // 磁盘缓存同样有上限；只清理本模块生成的散列文件。
+  if (++thumbWrites % 32 !== 1) return;
+  const files = fs.readdirSync(THUMB_DIR).filter(n => /^[a-f0-9]{32}\.jpg$/.test(n)).map(name => {
+    const file = path.join(THUMB_DIR, name), st = fs.lstatSync(file);
+    return { file, st };
+  }).filter(x => x.st.isFile()).sort((a, b) => a.st.mtimeMs - b.st.mtimeMs);
+  let total = files.reduce((n, x) => n + x.st.size, 0);
+  for (const entry of files) {
+    if (total <= THUMB_DISK_MAX_BYTES) break;
+    fs.unlinkSync(entry.file);
+    total -= entry.st.size;
+  }
+}
+
+function thumbnailWidth(value) {
+  if (!/^\d+$/.test(value || '')) return 0;
+  const requested = Math.min(1600, Math.max(80, Number(value)));
+  return [80, 160, 320, 600, 1000, 1600].find(w => w >= requested);
+}
+
 async function coverThumb(file, st, base64, width) {
   const sharp = loadSharp();
   if (!sharp) return null;
-  const key = `${file}@${width}:${st.mtimeMs}`;
+  const key = `v2:${file}@${width}:${st.mtimeMs}:${st.size}`;
   const hit = thumbCache.get(key);
   if (hit) { thumbCache.delete(key); thumbCache.set(key, hit); return hit.body; }
 
@@ -217,7 +296,7 @@ async function coverThumb(file, st, base64, width) {
 
   const body = await sharp(Buffer.from(base64, 'base64'))
     .rotate()
-    .resize({ width, withoutEnlargement: true })
+    .resize({ width, height: width * 2, fit: 'inside', withoutEnlargement: true })
     // 封面多为截图，透明区域统一压到纸面色，避免缩略后露黑底。
     .flatten({ background: '#FDFDF9' })
     .jpeg({ quality: 78 })
@@ -225,7 +304,8 @@ async function coverThumb(file, st, base64, width) {
   // 写盘失败不影响本次响应，只是下一次还要重新生成。
   try {
     fs.mkdirSync(THUMB_DIR, { recursive: true });
-    fs.writeFileSync(disk, body);
+    fs.writeFileSync(disk, body, { mode: 0o600 });
+    pruneThumbDisk();
   } catch {}
   cacheThumb(key, body);
   return body;
@@ -238,7 +318,7 @@ async function coverThumb(file, st, base64, width) {
 async function fileThumb(file, st, width) {
   const sharp = loadSharp();
   if (!sharp) return null;
-  const key = 'file:' + file + '@' + width + ':' + st.mtimeMs;
+  const key = 'v2:file:' + file + '@' + width + ':' + st.mtimeMs + ':' + st.size;
   const hit = thumbCache.get(key);
   if (hit) { thumbCache.delete(key); thumbCache.set(key, hit); return hit.body; }
 
@@ -254,13 +334,14 @@ async function fileThumb(file, st, width) {
   // sharp 直接吃文件路径，省掉一次 readFile 与 Buffer 拷贝。
   const body = await sharp(file)
     .rotate()
-    .resize({ width, withoutEnlargement: true })
+    .resize({ width, height: width * 2, fit: 'inside', withoutEnlargement: true })
     .flatten({ background: '#FDFDF9' })
     .jpeg({ quality: 78 })
     .toBuffer();
   try {
     fs.mkdirSync(THUMB_DIR, { recursive: true });
-    fs.writeFileSync(disk, body);
+    fs.writeFileSync(disk, body, { mode: 0o600 });
+    pruneThumbDisk();
   } catch {}
   cacheThumb(key, body);
   return body;
@@ -304,17 +385,18 @@ function buildCards(dirFilter) {
       cards.push({ relPath: rel, title: path.basename(rel), isMarkdown: false, mtime: st.mtimeMs, size: st.size, excerpt: '', dir: path.dirname(rel) === '.' ? '' : path.dirname(rel) });
       return;
     }
-    let entry;
-    try { entry = noteCache.read(full, st); } catch { return; }
+    let meta;
+    try { meta = readCardMeta(full, rel, st); } catch { return; }
     cards.push({
       relPath: rel,
       isMarkdown: true,
       mtime: st.mtimeMs,
       size: st.size,
       dir: path.dirname(rel) === '.' ? '' : path.dirname(rel),
-      ...cardDetails(entry, rel, resolveImage),
+      ...cardDetails(meta, rel, resolveImage),
     });
   });
+  for (const file of cardMetaCache.keys()) if (!liveFiles.has(file)) cardMetaCache.delete(file);
   noteCache.prune(liveFiles);
   cards.sort((a, b) => b.mtime - a.mtime);
   return cards;
@@ -461,20 +543,16 @@ const server = http.createServer(async (req, res) => {
 
       // 可选宽度：卡片只需几百像素，原图动辄数百 KB。缺省不带 w 时仍返回原图，
       // 网页端与既有调用方行为不变。
-      const requested = Number.parseInt(u.searchParams.get('w') || '', 10);
-      const width = Number.isFinite(requested) ? Math.min(1600, Math.max(80, requested)) : 0;
+      const width = thumbnailWidth(u.searchParams.get('w'));
 
       const baseTag = responses.etag(st);
-      const tag = width ? baseTag.slice(0, -1) + '-w' + width + '"' : baseTag;
+      let tag = width ? baseTag.slice(0, -1) + '-thumb-v2-w' + width + '"' : baseTag;
       const headers = {
         'Content-Type': width ? 'image/jpeg' : match[1],
-        // 缩略图由「文档 mtime + 宽度」唯一决定，可以放心长缓存。
-        // 文档改了 mtime 会变，ETag 与磁盘路径随之变化，不会读到旧图。
-        'Cache-Control': width ? 'private, max-age=2592000' : 'private, no-cache',
+        // 私有缓存必须重新验证；相同 URL 的封面可能已被替换。
+        'Cache-Control': 'private, no-cache',
         ETag: tag,
       };
-      if (responses.fresh(req, tag)) { res.writeHead(304, headers); res.end(); return; }
-
       let body = null;
       if (width) {
         try { body = await coverThumb(full, st, match[2], width); } catch { body = null; }
@@ -483,7 +561,10 @@ const server = http.createServer(async (req, res) => {
         // sharp 未安装或解码失败时退回原图，并恢复真实 Content-Type。
         body = responses.coverBody(full, st, match[2]);
         headers['Content-Type'] = match[1];
+        tag = baseTag;
+        headers.ETag = tag;
       }
+      if (responses.fresh(req, tag)) { res.writeHead(304, headers); res.end(); return; }
       headers['Content-Length'] = body.length;
       res.writeHead(200, headers); res.end(req.method === 'HEAD' ? undefined : body); return;
     }
@@ -648,17 +729,16 @@ const server = http.createServer(async (req, res) => {
       const ext = path.extname(abs).toLowerCase();
 
       // 图片可按宽度出缩略图。原图常常几百 KB，卡片封面只需要几百像素。
-      const requested = Number.parseInt(u.searchParams.get('w') || '', 10);
-      const width = Number.isFinite(requested) ? Math.min(1600, Math.max(80, requested)) : 0;
+      const width = thumbnailWidth(u.searchParams.get('w'));
       if (width && ext !== '.svg' && IMAGE_EXT.test(ext)) {
         const thumb = await fileThumb(abs, st, width).catch(() => null);
         if (thumb) {
           const base = responses.etag(st);
           const headers = {
             'Content-Type': 'image/jpeg',
-            // 缩略图由「文件 mtime + 宽度」唯一决定，可长缓存。
-            'Cache-Control': 'private, max-age=2592000',
-            ETag: base.slice(0, -1) + '-w' + width + '"',
+            // 内容可缓存，使用 ETag 校验后再复用，避免同地址图片更新后滞留。
+            'Cache-Control': 'private, no-cache',
+            ETag: base.slice(0, -1) + '-thumb-v2-w' + width + '"',
           };
           if (responses.fresh(req, headers.ETag)) { res.writeHead(304, headers); res.end(); return; }
           headers['Content-Length'] = thumb.length;

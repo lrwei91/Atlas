@@ -106,6 +106,14 @@ async function serverTests() {
     const coverCard = name => coverCards.find(card => card.relPath === name);
     assert.equal(coverCard('cover-field.md').cover, '/files/resources/body.png');
     assert.equal(coverCard('cover-fallback-only.md').cover, '/files/resources/fallback-covers/' + encodeURIComponent('工具 封面.png'));
+    const managedCoverPath = 'resources/covers/' + 'a'.repeat(16) + '/' + 'b'.repeat(64) + '.jpg';
+    fs.mkdirSync(path.dirname(path.join(vault, managedCoverPath)), { recursive: true });
+    fs.writeFileSync(path.join(vault, managedCoverPath), Buffer.from('managed-image-fixture'));
+    fs.writeFileSync(path.join(vault, 'notes', 'managed-cover.md'), '---\ncover: "' + managedCoverPath + '"\n---\n# Managed\n![](resources/body.png)');
+    const managedCards = (await (await fetch(base + '/api/cards', { headers: { Cookie: cookie } })).json()).cards;
+    assert.equal(managedCards.find(card => card.relPath === 'managed-cover.md').cover, '/files/' + managedCoverPath);
+    fs.unlinkSync(path.join(vault, 'notes', 'managed-cover.md'));
+
     assert.equal(coverCard('cover-body-remote.md').cover, 'https://example.com/original.jpg');
     assert.equal(coverCard('cover-body-data.md').cover, '/api/cover?path=cover-body-data.md');
     assert.equal(coverCard('cover-body-data.md').chars, 4, 'body image Base64 must not contribute to card or total character counts');
