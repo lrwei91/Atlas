@@ -54,11 +54,12 @@ module.exports = function createKnowledge(vault, { roots = ['*'], noteCache = re
     const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
     if (!terms.length) return [];
     const results = [];
+    const readForSearch = noteCache.readSearch || noteCache.read;
     for (const rel of list()) {
       const full = resolveNote(rel);
       if (!full) continue;
       let entry, st;
-      try { st = fs.statSync(full); if (st.size > maxReadBytes) continue; entry = noteCache.read(full, st); } catch { continue; }
+      try { st = fs.statSync(full); if (st.size > maxReadBytes) continue; entry = readForSearch(full, st); } catch { continue; }
       if (!terms.every(term => entry.lower.includes(term))) continue;
       const snippets = [];
       for (const line of entry.searchContent.split('\n')) {

@@ -1,11 +1,75 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { JSDOM } = require('jsdom');
+let parse5;
+try { parse5 = require('parse5'); } catch { parse5 = null; }
+let jsdomMod;
+function getJSDOM() {
+  if (!jsdomMod) jsdomMod = require('jsdom').JSDOM;
+  return jsdomMod;
+}
 const marked = require('./public/vendor/marked.min.js');
 const reader = require('./public/reader.js');
 const textCount = require('./text-count');
 const versionOf = require('./document-version');
+const MEDIA_DATA_URI_RE = /data:(?:image|audio|video)\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}/gi;
+
+function extractDocumentRefs(content) {
+  // resolveImage and resolveLink ignore data: URIs; strip large base64 payloads
+  // before Markdown/HTML parsing so opening multi-MB notes stays sub-20ms.
+  const compact = reader.prepare(content).replace(MEDIA_DATA_URI_RE, '');
+  const html = marked.parse(compact);
+  if (!/<(?:img|video|a)[\s>]/i.test(html)) return { sources: [], hrefs: [] };
+
+  const hrefSet = new Set();
+  const sourceSet = new Set();
+  if (parse5) {
+    const fragment = parse5.parseFragment(html);
+    function attrOf(node, name) {
+      const attr = node.attrs?.find(a => a.name === name);
+      return attr ? attr.value : null;
+    }
+    function walk(node, inVideo) {
+      if (!node) return;
+      const tag = node.tagName;
+      const isHtml = node.namespaceURI === 'http://www.w3.org/1999/xhtml';
+      if (isHtml && tag === 'a') {
+        const href = attrOf(node, 'href');
+        if (href !== null) hrefSet.add(href);
+      } else if (isHtml && tag === 'img') {
+        const src = attrOf(node, 'src');
+        if (src) sourceSet.add(src);
+      } else if (isHtml && tag === 'video') {
+        const src = attrOf(node, 'src');
+        const poster = attrOf(node, 'poster');
+        if (src) sourceSet.add(src);
+        if (poster) sourceSet.add(poster);
+      } else if (isHtml && tag === 'source' && inVideo) {
+        const src = attrOf(node, 'src');
+        if (src) sourceSet.add(src);
+      }
+      const nextInVideo = inVideo || (isHtml && tag === 'video');
+      if (node.childNodes) {
+        for (const child of node.childNodes) walk(child, nextInVideo);
+      }
+    }
+    walk(fragment, false);
+    return { sources: [...sourceSet], hrefs: [...hrefSet] };
+  }
+
+  const JSDOM = getJSDOM();
+  const fragment = JSDOM.fragment(html);
+  for (const el of fragment.querySelectorAll('a[href]')) hrefSet.add(el.getAttribute('href'));
+  for (const el of fragment.querySelectorAll('img,video,video source')) {
+    const src = el.getAttribute('src');
+    if (src) sourceSet.add(src);
+    if (el.tagName === 'VIDEO') {
+      const poster = el.getAttribute('poster');
+      if (poster) sourceSet.add(poster);
+    }
+  }
+  return { sources: [...sourceSet], hrefs: [...hrefSet] };
+}
 module.exports = function(vault, safeResolve, noteCache = require('./note-cache')()) {
   vault = fs.realpathSync(vault);
   const notes = path.join(vault, 'notes');
@@ -89,20 +153,12 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
     const entry = noteCache.read(full, st);
     const content = entry.content;
     const version = entry.version || (entry.version = versionOf(content));
-    let { sources, hrefs } = entry.parsed || { sources: [], hrefs: [] };
     // Most notes contain no media; avoid constructing a DOM for those notes.
     if (!entry.parsed) {
-      const html = marked.parse(reader.prepare(content));
-      if (/<(?:img|video|a)[\s>]/i.test(html)) {
-        const dom = new JSDOM(html);
-        try {
-          hrefs = [...new Set([...dom.window.document.querySelectorAll('a[href]')].map(el => el.getAttribute('href')))];
-          sources = [...new Set([...dom.window.document.querySelectorAll('img,video,video source')].flatMap(el => [el.getAttribute('src'), el.tagName === 'VIDEO' ? el.getAttribute('poster') : null]).filter(Boolean))];
-        } finally { dom.window.close(); }
-      }
       // Cache syntax only; resolve paths and share allowlists against live files.
-      entry.parsed = { sources, hrefs };
+      entry.parsed = extractDocumentRefs(content);
     }
+    const { sources, hrefs } = entry.parsed;
     let index;
     const getIndex = () => {
       if (!index) {

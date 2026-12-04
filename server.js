@@ -277,14 +277,14 @@ function thumbnailWidth(value) {
   return [80, 160, 320, 600, 1000, 1600].find(w => w >= requested);
 }
 
-async function coverThumb(file, st, base64, width) {
-  const sharp = loadSharp();
-  if (!sharp) return null;
-  const key = `v2:${file}@${width}:${st.mtimeMs}:${st.size}`;
+function coverThumbCacheKey(file, st, width) {
+  return `v2:${file}@${width}:${st.mtimeMs}:${st.size}`;
+}
+
+function cachedCoverThumb(file, st, width) {
+  const key = coverThumbCacheKey(file, st, width);
   const hit = thumbCache.get(key);
   if (hit) { thumbCache.delete(key); thumbCache.set(key, hit); return hit.body; }
-
-  // 落盘缓存优先：服务刚重启、内存还没预热时，这一步能直接命中。
   const disk = thumbDiskPath(key);
   if (statOrNull(disk)?.isFile()) {
     try {
@@ -293,6 +293,16 @@ async function coverThumb(file, st, base64, width) {
       return body;
     } catch { /* 读盘失败就退回重新生成 */ }
   }
+  return null;
+}
+
+async function coverThumb(file, st, base64, width) {
+  const sharp = loadSharp();
+  if (!sharp) return null;
+  const cached = cachedCoverThumb(file, st, width);
+  if (cached) return cached;
+  const key = coverThumbCacheKey(file, st, width);
+  const disk = thumbDiskPath(key);
 
   const body = await sharp(Buffer.from(base64, 'base64'))
     .rotate()
@@ -536,16 +546,32 @@ const server = http.createServer(async (req, res) => {
       const rel = u.searchParams.get('path') || '', full = safeResolve(NOTES, rel);
       const st = full && statOrNull(full);
       if (!st?.isFile() || path.extname(full).toLowerCase() !== '.md') { sendJSON(res, 404, { error: '封面不存在' }); return; }
+
+      // 可选宽度：卡片只需几百像素，原图动辄数百 KB。缺省不带 w 时仍返回原图，
+      // 网页端与既有调用方行为不变。
+      const width = thumbnailWidth(u.searchParams.get('w'));
+      const baseTag = responses.etag(st);
+      if (width) {
+        const thumbTag = baseTag.slice(0, -1) + '-thumb-v2-w' + width + '"';
+        const thumbHeaders = {
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'private, no-cache',
+          ETag: thumbTag,
+        };
+        // 命中内存或磁盘缩略图缓存时，直接走 304 或返回缩略图，跳过读取整篇 Markdown。
+        const cached = cachedCoverThumb(full, st, width);
+        if (cached) {
+          if (responses.fresh(req, thumbTag)) { res.writeHead(304, thumbHeaders); res.end(); return; }
+          thumbHeaders['Content-Length'] = cached.length;
+          res.writeHead(200, thumbHeaders); res.end(req.method === 'HEAD' ? undefined : cached); return;
+        }
+      }
+
       const entry = noteCache.read(full, st);
       const source = coverFrom(entry.content, rel, documents.createImageResolver(), entry);
       const match = source?.match(/^data:(image\/(?:png|jpeg|gif|webp|avif|bmp));base64,(.+)$/);
       if (!match) { sendJSON(res, 404, { error: '封面不存在' }); return; }
 
-      // 可选宽度：卡片只需几百像素，原图动辄数百 KB。缺省不带 w 时仍返回原图，
-      // 网页端与既有调用方行为不变。
-      const width = thumbnailWidth(u.searchParams.get('w'));
-
-      const baseTag = responses.etag(st);
       let tag = width ? baseTag.slice(0, -1) + '-thumb-v2-w' + width + '"' : baseTag;
       const headers = {
         'Content-Type': width ? 'image/jpeg' : match[1],
