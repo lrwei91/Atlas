@@ -3,7 +3,9 @@
 const escape = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function body(source) { return String(source || '').replace(/^\uFEFF?---\s*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/, ''); }
 function prepare(source, names = {}) {
-  return body(source).split(/(^\s*```[^\n]*\n[\s\S]*?^\s*```[^\n]*$|^\s*~~~[^\n]*\n[\s\S]*?^\s*~~~[^\n]*$)/gm).map((part, i) => i % 2 ? part : part
+  const markdown = body(source);
+  if (!markdown.includes('[[')) return markdown;
+  return markdown.split(/(^\s*```[^\n]*\n[\s\S]*?^\s*```[^\n]*$|^\s*~~~[^\n]*\n[\s\S]*?^\s*~~~[^\n]*$)/gm).map((part, i) => i % 2 ? part : part
     .replace(/!\[\[([^\]\n|]+)(?:\|([^\]\n]*))?\]\]/g, (_, target, size) => {
       const dims = /^(\d+)(?:x(\d+))?$/.exec(size || '');
       const video = /\.(mp4|webm|ogv|mov|m4v)(?:[?#]|$)/i.test(target);

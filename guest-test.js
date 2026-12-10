@@ -36,6 +36,8 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
     const dom = new JSDOM(html, {
       url: base + '/', runScripts: 'outside-only',
       beforeParse(window) {
+        // This DOM uses Node fetch, which requires signals from the same implementation.
+        window.AbortController = globalThis.AbortController;
         window.fetch = (input, options = {}) => {
           const url = typeof input === 'string' ? input : input.url;
           const abs = url.startsWith('http') ? url : base + url;

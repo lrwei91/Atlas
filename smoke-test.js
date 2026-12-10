@@ -13,6 +13,8 @@ const assert = require('node:assert/strict');
     url: base + '/',
     runScripts: 'outside-only',
     beforeParse(window) {
+      // This DOM uses Node fetch, which requires signals from the same implementation.
+      window.AbortController = globalThis.AbortController;
       window.fetch = (input, options = {}) => {
         const url = typeof input === 'string' ? input : input.url;
         // Browser smoke uses a stub; real publish/revoke is tested against a bare repo in share-test.js.

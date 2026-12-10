@@ -73,12 +73,13 @@ function extractDocumentRefs(content) {
 module.exports = function(vault, safeResolve, noteCache = require('./note-cache')()) {
   vault = fs.realpathSync(vault);
   const notes = path.join(vault, 'notes');
+  const mediaExtension = /\.(png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|ogv|mov|m4v)$/i;
   function images(dir, result = []) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith('.') || e.isSymbolicLink()) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) images(full, result);
-      else if (/\.(png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|ogv|mov|m4v)$/i.test(e.name)) result.push(path.relative(vault, full).split(path.sep).join('/'));
+      else if (e.isFile() && mediaExtension.test(e.name)) result.push(path.relative(vault, full).split(path.sep).join('/'));
     }
     return result;
   }
@@ -88,9 +89,10 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
     try { target = decodeURIComponent(target); } catch {}
     target = target.replace(/^file:\/\//, '').replace(/^\/files\//, '').replace(/\\/g, '/');
     if (target.startsWith(vault + '/')) target = target.slice(vault.length + 1);
+    if (!mediaExtension.test(target)) return null;
     const candidates = [path.posix.join('notes', path.posix.dirname(rel), target), target.replace(/^\//,''), 'resources/attachments/' + target, 'resources/' + target, 'notes/' + target];
     for (const candidate of candidates) {
-      if (!/^(notes|resources)\//.test(candidate) || !/\.(png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|ogv|mov|m4v)$/i.test(candidate)) continue;
+      if (!/^(notes|resources)\//.test(candidate)) continue;
       const absolute = safeResolve(vault, candidate);
       if (absolute && fs.statSync(absolute).isFile()) return path.relative(vault, absolute).split(path.sep).join('/');
     }
@@ -148,8 +150,9 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
   }
   function read(rel) {
     const full = safeResolve(notes, rel);
-    if (!full || !fs.statSync(full).isFile() || path.extname(full).toLowerCase() !== '.md') return null;
-    const st = fs.statSync(full);
+    if (!full || path.extname(full).toLowerCase() !== '.md') return null;
+    const st = fs.statSync(full, { throwIfNoEntry: false });
+    if (!st?.isFile()) return null;
     const entry = noteCache.read(full, st);
     const content = entry.content;
     const version = entry.version || (entry.version = versionOf(content));
@@ -157,21 +160,12 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
     if (!entry.parsed) {
       // Cache syntax only; resolve paths and share allowlists against live files.
       entry.parsed = extractDocumentRefs(content);
+      entry.heading = reader.body(content).match(/^#\s+(.+)$/m)?.[1];
     }
     const { sources, hrefs } = entry.parsed;
-    let index;
-    const getIndex = () => {
-      if (!index) {
-        index = [];
-        for (const dir of ['notes', 'resources']) {
-          const fullDir = safeResolve(vault, dir);
-          if (fullDir) images(fullDir, index);
-        }
-      }
-      return index;
-    };
+    const findImage = createImageResolver();
     const assets = Object.create(null);
-    for (const source of sources) { const asset = resolveImage(source, rel, getIndex); if (asset) assets[source] = asset; }
+    for (const source of sources) { const asset = findImage(source, rel); if (asset) assets[source] = asset; }
     let noteIndex;
     const getNotes = () => {
       if (!noteIndex) {
@@ -192,7 +186,7 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
       if (link?.type === 'missing') {
         let raw = href;
         if (raw.startsWith('#doc=')) { try { raw = decodeURIComponent(raw.slice(5)); } catch {} }
-        const media = resolveImage(raw, rel, getIndex);
+        const media = findImage(raw, rel);
         if (media) link = { type: 'asset', path: media };
       }
       if (link) {
@@ -200,7 +194,7 @@ module.exports = function(vault, safeResolve, noteCache = require('./note-cache'
         if (link.type === 'asset' && /\.(png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|ogv|mov|m4v)$/i.test(link.path)) assets[href] = link.path;
       }
     }
-    const title = (reader.body(content).match(/^#\s+(.+)$/m) || [])[1] || path.basename(rel, '.md');
+    const title = entry.heading || path.basename(rel, '.md');
     return { relPath: rel, title, isMarkdown: true, content, assets, links, version, mtime: st.mtimeMs, size: st.size };
   }
   return { read, createImageResolver, coverSources };

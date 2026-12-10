@@ -12,7 +12,7 @@ function load() {
   const current = signature();
   if (cached && stamp === current) return cached;
   const data = current ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-  cached = data; stamp = signature(); byPath = new Map();
+  cached = data; stamp = current; byPath = new Map();
   for (const [token, value] of Object.entries(data)) {
     if (validToken(token)) byPath.set(value.relPath, token);
   }
@@ -26,7 +26,12 @@ function save(data) {
 }
 function find(rel) { load(); return byPath.get(rel) || null; }
 function create(rel) { const existing = find(rel); if (existing) return existing; const all = load(); const token = shortToken(all); all[token] = { relPath: rel, createdAt: new Date().toISOString() }; save(all); return token; }
-function revoke(rel) { const all = load(); for (const [token,value] of Object.entries(all)) if (value.relPath === rel) delete all[token]; save(all); }
+function revoke(rel) {
+  const all = load();
+  if (!byPath.has(rel)) return;
+  for (const [token, value] of Object.entries(all)) if (value.relPath === rel) delete all[token];
+  save(all);
+}
 function get(token) { if (!validToken(token)) return null; return load()[token] || null; }
 function paths() { load(); return new Set(byPath.keys()); }
 module.exports = { find, create, revoke, get, paths };

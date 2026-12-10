@@ -914,6 +914,7 @@ document.addEventListener('keydown', event => {
 });
 /* ============ 状态 ============ */
 let allCards = [];
+const cardsByPath = new Map();
 let treeData = null;
 let dirCounts = new Map();
 let countByDay = new Map();
@@ -1239,10 +1240,12 @@ async function loadCatalog(url, apply) {
 }
 function loadCards() { return loadCatalog('/api/cards', j => {
   allCards = j.cards;
+  cardsByPath.clear();
   nameIndex = {};
   dirCounts = new Map();
   countByDay = new Map();
   for (const c of allCards) {
+    cardsByPath.set(c.relPath, c);
     const day = ymdOf(c.mtime);
     countByDay.set(day, (countByDay.get(day) || 0) + 1);
     const parts = c.dir.split('/').filter(Boolean);
@@ -1479,7 +1482,7 @@ async function renderDoc(relPath, epoch = ++viewEpoch) {
   if (!result.ok) { main.innerHTML = emptyState('文档不存在或无法读取'); return; }
   const doc = result.doc;
   if (!isCurrentView(epoch)) return;
-  const card = allCards.find(c => c.relPath === relPath) || {};
+  const card = cardsByPath.get(relPath) || {};
 
   if (!doc.isMarkdown) {
     const url = fileUrl('notes/' + relPath);
@@ -1525,7 +1528,7 @@ async function renderDoc(relPath, epoch = ++viewEpoch) {
   let shareUrl = null;
   const shareButton = $('#btn-share');
   const mounted = () => isCurrentView(epoch) && shareButton.isConnected;
-  const showShare = url => { if (!mounted()) return; shareUrl = url; const current = allCards.find(card => card.relPath === relPath); if (current) current.isShared = !!url; renderSidebar(); $('#btn-revoke').hidden = !url; $('#btn-share').textContent = url ? '复制分享链接' : '分享文档'; };
+  const showShare = url => { if (!mounted()) return; shareUrl = url; const current = cardsByPath.get(relPath); if (current) current.isShared = !!url; renderSidebar(); $('#btn-revoke').hidden = !url; $('#btn-share').textContent = url ? '复制分享链接' : '分享文档'; };
   fetch(shareEndpoint).then(r => r.json()).then(result => { if (mounted()) showShare(result.url); }).catch(() => { if (mounted()) $('#share-status').textContent = '分享状态加载失败，请重试'; });
   $('#btn-share').onclick = async () => {
     const button = $('#btn-share'); button.disabled = true;
@@ -1639,7 +1642,7 @@ async function renderMobileDoc(relPath, epoch) {
   if (!result.ok) { body.innerHTML = emptyState('文档不存在或无法读取'); return; }
   const doc = result.doc;
   if (!isCurrentView(epoch) || !isMobile()) return;
-  const card = allCards.find(c => c.relPath === relPath) || {};
+  const card = cardsByPath.get(relPath) || {};
   const dirLabel = card.dir || relPath.split('/').slice(0, -1).join('/');
   const title = card.title || doc.title || relPath.split('/').pop();
 
@@ -1693,7 +1696,7 @@ async function renderMobileDoc(relPath, epoch) {
   const showShare = url => {
     if (!mounted()) return;
     shareUrl = url;
-    const current = allCards.find(c => c.relPath === relPath);
+    const current = cardsByPath.get(relPath);
     if (current) current.isShared = !!url;
     renderSidebar();
     // 顶栏按钮双状态：未分享=分享图标，已分享=高亮对勾
@@ -1949,6 +1952,7 @@ function enterEditMode(relPath, doc, opts = {}) {
 }
 
 /* ============ 搜索视图 ============ */
+let activeSearch;
 async function renderSearch(q, epoch = ++viewEpoch) {
   if (!q) { renderView(); return; }
   const target = renderTarget();
@@ -1959,33 +1963,41 @@ async function renderSearch(q, epoch = ++viewEpoch) {
     $('#m-sub').textContent = `「${q}」`;
   }
   target.innerHTML = loadingState('正在搜索…');
-  const r = await fetch('/api/search?q=' + encodeURIComponent(q));
-  const j = await r.json();
+  activeSearch?.abort();
+  const controller = new AbortController();
+  activeSearch = controller;
+  let j;
+  try {
+    const response = await fetch('/api/search?q=' + encodeURIComponent(q), { signal: controller.signal });
+    if (response.ok === false) throw Error('搜索失败，请重试');
+    j = await response.json();
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    throw error;
+  } finally {
+    if (activeSearch === controller) activeSearch = null;
+  }
   if (!isCurrentView(epoch)) return;
-  if (isMobile()) $('#m-sub').textContent = `「${q}」 · ${j.results.length} 篇命中`;
-  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const hl = (text) => {
-    let s = esc(text);
-    for (const t of terms) {
-      const re = new RegExp('(' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
-      s = s.replace(re, '<mark>$1</mark>');
-    }
-    return s;
-  };
+  const terms = [...new Set(q.toLowerCase().split(/\s+/).filter(Boolean))];
+  const alternatives = terms.sort((a, b) => b.length - a.length)
+    .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = alternatives.length ? new RegExp('(' + alternatives.join('|') + ')', 'gi') : null;
+  const hl = text => pattern ? text.split(pattern).map((part, i) =>
+    i % 2 ? '<mark>' + esc(part) + '</mark>' : esc(part)).join('') : esc(text);
   const results = j.results.map((res, i) => `
       <div class="result" role="link" tabindex="0" data-rel="${esc(res.relPath)}" style="animation-delay:${Math.min(i, 20) * 80}ms">
         <div class="r-title">${hl(res.title)}</div>
         <div class="r-dir">${badgeHTML(res.dir)} <span style="margin-left:6px">${esc(res.dir || '根目录')} · ${fmtDate(res.mtime)}</span></div>
         ${res.snippets.map(s => `<div class="r-snippet">…${hl(s)}…</div>`).join('')}
       </div>`).join('');
-  if (!j.results.length) {
-    target.innerHTML = emptyState(`没有找到与「${esc(q)}」相关的内容`);
-    return;
-  }
   if (isMobile()) {
     $('#m-viewhead').style.display = 'flex';
     $('#m-title').textContent = '搜索';
     $('#m-sub').textContent = `「${q}」 · ${j.results.length} 篇命中`;
+  }
+  if (!j.results.length) {
+    target.innerHTML = emptyState(`没有找到与「${esc(q)}」相关的内容`);
+    return;
   }
   target.innerHTML = (isMobile() ? '' : `
     <div class="view-head"><h1>搜索</h1><span class="sub">「${esc(q)}」 · ${j.results.length} 篇命中</span></div>`) + results;
@@ -2029,6 +2041,7 @@ function renderView() {
     history.replaceState(null, '', acceptedHash || '#all');
     return;
   }
+  activeSearch?.abort();
   captureListPosition(renderTarget());
   clearEditor();
   const nextRoute = parseHash();

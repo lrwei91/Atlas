@@ -21,7 +21,6 @@ const auth = require('./auth');
 const shares = require('./shares');
 let shareQueue = Promise.resolve();
 function shareMutation(work) { const result = shareQueue.then(work); shareQueue = result.catch(() => {}); return result; }
-async function revokeShare(rel) { shares.revoke(rel); }
 const demo = require('./demo-vault');
 const readBody = require('./request-body');
 const versionOf = require('./document-version');
@@ -30,16 +29,18 @@ const responses = require('./response-cache');
 const imageSize = require('./image-size');
 const textCount = require('./text-count');
 const safeResolve = require('./safe-path');
+const directoryEntries = require('./search-directory');
 
 const VAULT = path.resolve(process.env.ATLAS_VAULT || '/Users/lrwei91/Library/Mobile Documents/com~apple~CloudDocs/知识库');
-const NOTES = path.join(VAULT, 'notes');
+const NOTES = path.join(fs.realpathSync(VAULT), 'notes');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const PORT = Number(process.env.PORT || 4317);
 const noteCache = require('./note-cache')();
 const documents = require('./documents')(VAULT, safeResolve, noteCache);
 const knowledge = require('./knowledge')(VAULT, { noteCache });
 
-const IGNORE_FILES = new Set(['.DS_Store', '.obsidian', '.trash']);
+const nameOrder = new Intl.Collator('zh-CN', { numeric: true });
+const compareEntries = (a, b) => nameOrder.compare(a.name, b.name);
 const EXCLUDED_CARD_PATHS = new Set(['00-notes-index.md']);
 const MIME = {
   '.md': 'text/markdown; charset=utf-8',
@@ -77,10 +78,9 @@ function safeResolveForCreate(base, rel) {
   return path.join(realDir, path.basename(resolved));
 }
 
-function excerptFrom(content) {
-  const lines = reader.body(content).split('\n');
+function excerptFrom(body) {
   let inFence = false;
-  for (const raw of lines) {
+  for (const [raw] of body.matchAll(/[^\n]+/g)) {
     const line = raw.trim();
     if (line.startsWith('```')) { inFence = !inFence; continue; }
     if (inFence) continue;
@@ -95,15 +95,22 @@ function excerptFrom(content) {
   return '';
 }
 
-function walk(dir, cb) {
-  let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-  entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+function walk(dir, cb, filter) {
+  let entries, rest;
+  try {
+    if (filter?.length) {
+      const [name, ...tail] = filter;
+      entries = fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.name === name);
+      rest = tail;
+    } else {
+      entries = directoryEntries(dir, true);
+    }
+  } catch { return; }
   for (const e of entries) {
-    if (IGNORE_FILES.has(e.name) || e.name.startsWith('.') || e.isSymbolicLink()) continue;
+    if (e.name.startsWith('.') || e.isSymbolicLink()) continue;
     const full = path.join(dir, e.name);
-    if (e.isDirectory()) walk(full, cb);
-    else cb(full);
+    if (e.isDirectory()) walk(full, cb, rest);
+    else if (!rest?.length && e.isFile()) cb(full, e.ino === undefined ? null : e);
   }
 }
 
@@ -161,7 +168,9 @@ function readCardMeta(full, rel, st) {
   const hit = cardMetaCache.get(full);
   if (hit?.key === key) return hit;
 
-  const content = fs.readFileSync(full, 'utf8');
+  const content = noteCache.readCurrent(full, st);
+  if (content === null) return null;
+  noteCache.primeSearch(full, st, content);
   const body = reader.body(content);
   const { chars, coverSources: bodyCandidates } = textCount.analyze(content, { needCovers: true });
   const rawCandidates = coverCandidatesFrom(content, bodyCandidates);
@@ -185,7 +194,7 @@ function readCardMeta(full, rel, st) {
     key,
     card: {
       title: ((body.match(/^#\s+(.+)$/m) || [])[1] || path.basename(rel, '.md')).trim().slice(0, 80),
-      excerpt: excerptFrom(content),
+      excerpt: excerptFrom(body),
       chars,
     },
     coverCandidates,
@@ -277,12 +286,11 @@ function thumbnailWidth(value) {
   return [80, 160, 320, 600, 1000, 1600].find(w => w >= requested);
 }
 
-function coverThumbCacheKey(file, st, width) {
-  return `v2:${file}@${width}:${st.mtimeMs}:${st.size}`;
+function thumbnailKey(kind, file, st, width) {
+  return `v3:${kind}:${file}@${width}:${fileCacheKey(st)}`;
 }
 
-function cachedCoverThumb(file, st, width) {
-  const key = coverThumbCacheKey(file, st, width);
+function cachedThumb(key) {
   const hit = thumbCache.get(key);
   if (hit) { thumbCache.delete(key); thumbCache.set(key, hit); return hit.body; }
   const disk = thumbDiskPath(key);
@@ -296,65 +304,37 @@ function cachedCoverThumb(file, st, width) {
   return null;
 }
 
-async function coverThumb(file, st, base64, width) {
+const pendingThumbs = new Map();
+
+async function renderThumb(key, width, input) {
   const sharp = loadSharp();
   if (!sharp) return null;
-  const cached = cachedCoverThumb(file, st, width);
-  if (cached) return cached;
-  const key = coverThumbCacheKey(file, st, width);
-  const disk = thumbDiskPath(key);
+  if (pendingThumbs.has(key)) return pendingThumbs.get(key);
 
-  const body = await sharp(Buffer.from(base64, 'base64'))
-    .rotate()
-    .resize({ width, height: width * 2, fit: 'inside', withoutEnlargement: true })
-    // 封面多为截图，透明区域统一压到纸面色，避免缩略后露黑底。
-    .flatten({ background: '#FDFDF9' })
-    .jpeg({ quality: 78 })
-    .toBuffer();
-  // 写盘失败不影响本次响应，只是下一次还要重新生成。
-  try {
-    fs.mkdirSync(THUMB_DIR, { recursive: true });
-    fs.writeFileSync(disk, body, { mode: 0o600 });
-    pruneThumbDisk();
-  } catch {}
-  cacheThumb(key, body);
-  return body;
-}
-
-/// 磁盘上的图片文件按宽度出缩略图，供 `/files/` 路由使用。
-///
-/// 卡片封面多数是相对路径引用的原图（`![[resources/attachments/…]]`），
-/// 一张几百 KB 到 1MB，走隧道时和缩略图差一个数量级。
-async function fileThumb(file, st, width) {
-  const sharp = loadSharp();
-  if (!sharp) return null;
-  const key = 'v2:file:' + file + '@' + width + ':' + st.mtimeMs + ':' + st.size;
-  const hit = thumbCache.get(key);
-  if (hit) { thumbCache.delete(key); thumbCache.set(key, hit); return hit.body; }
-
-  const disk = thumbDiskPath(key);
-  if (statOrNull(disk)?.isFile()) {
+  const render = async () => {
+    const body = await sharp(input())
+      .rotate()
+      .resize({ width, height: width * 2, fit: 'inside', withoutEnlargement: true })
+      .flatten({ background: '#FDFDF9' })
+      .jpeg({ quality: 78 })
+      .toBuffer();
+    cacheThumb(key, body);
+    const disk = thumbDiskPath(key);
+    const temp = disk + '.' + crypto.randomUUID() + '.tmp';
     try {
-      const body = fs.readFileSync(disk);
-      cacheThumb(key, body);
-      return body;
-    } catch { /* 读盘失败就退回重新生成 */ }
-  }
-
-  // sharp 直接吃文件路径，省掉一次 readFile 与 Buffer 拷贝。
-  const body = await sharp(file)
-    .rotate()
-    .resize({ width, height: width * 2, fit: 'inside', withoutEnlargement: true })
-    .flatten({ background: '#FDFDF9' })
-    .jpeg({ quality: 78 })
-    .toBuffer();
-  try {
-    fs.mkdirSync(THUMB_DIR, { recursive: true });
-    fs.writeFileSync(disk, body, { mode: 0o600 });
-    pruneThumbDisk();
-  } catch {}
-  cacheThumb(key, body);
-  return body;
+      fs.mkdirSync(THUMB_DIR, { recursive: true });
+      fs.writeFileSync(temp, body, { mode: 0o600 });
+      fs.renameSync(temp, disk);
+      pruneThumbDisk();
+    } catch {
+      try { fs.unlinkSync(temp); } catch {}
+    }
+    return body;
+  };
+  const task = render();
+  pendingThumbs.set(key, task);
+  try { return await task; }
+  finally { pendingThumbs.delete(key); }
 }
 
 /* ---------- API 实现 ---------- */
@@ -364,16 +344,9 @@ function buildTree() {
     const children = [];
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return children; }
-    entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
-    for (const e of entries) {
-      if (IGNORE_FILES.has(e.name) || e.name.startsWith('.')) continue;
-      if (e.isDirectory()) {
-        children.push({
-          name: e.name,
-          relPath: relToNotes(path.join(dir, e.name)),
-          children: scan(path.join(dir, e.name)),
-        });
-      }
+    for (const e of entries.filter(e => e.isDirectory() && !e.name.startsWith('.')).sort(compareEntries)) {
+      const full = path.join(dir, e.name);
+      children.push({ name: e.name, relPath: relToNotes(full), children: scan(full) });
     }
     return children;
   }
@@ -383,13 +356,13 @@ function buildTree() {
 function buildCards(dirFilter) {
   const resolveImage = documents.createImageResolver();
   const cards = [];
-  const liveFiles = new Set();
-  walk(NOTES, (full) => {
-    liveFiles.add(full);
+  const filter = dirFilter ? dirFilter.replace(/\/+$/, '').split('/') : null;
+  const liveFiles = filter ? null : new Set();
+  walk(NOTES, (full, metadata) => {
+    liveFiles?.add(full);
     const rel = relToNotes(full);
     if (EXCLUDED_CARD_PATHS.has(rel)) return;
-    if (dirFilter && !(rel + '/').startsWith(dirFilter.replace(/\/+$/, '') + '/')) return;
-    const st = statOrNull(full);
+    const st = metadata || statOrNull(full);
     if (!st) return;
     if (path.extname(full).toLowerCase() !== '.md') {
       cards.push({ relPath: rel, title: path.basename(rel), isMarkdown: false, mtime: st.mtimeMs, size: st.size, excerpt: '', dir: path.dirname(rel) === '.' ? '' : path.dirname(rel) });
@@ -397,6 +370,7 @@ function buildCards(dirFilter) {
     }
     let meta;
     try { meta = readCardMeta(full, rel, st); } catch { return; }
+    if (!meta) return;
     cards.push({
       relPath: rel,
       isMarkdown: true,
@@ -405,15 +379,13 @@ function buildCards(dirFilter) {
       dir: path.dirname(rel) === '.' ? '' : path.dirname(rel),
       ...cardDetails(meta, rel, resolveImage),
     });
-  });
-  for (const file of cardMetaCache.keys()) if (!liveFiles.has(file)) cardMetaCache.delete(file);
-  noteCache.prune(liveFiles);
+  }, filter);
+  if (liveFiles) {
+    for (const file of cardMetaCache.keys()) if (!liveFiles.has(file)) cardMetaCache.delete(file);
+    noteCache.prune(liveFiles);
+  }
   cards.sort((a, b) => b.mtime - a.mtime);
   return cards;
-}
-
-function searchDocs(q) {
-  return knowledge.search(q);
 }
 
 /* ---------- HTTP ---------- */
@@ -421,7 +393,7 @@ function searchDocs(q) {
 function sendJSON(res, code, obj) {
   responses.json(res, code, obj);
 }
-function sendDocument(req, res, doc) {
+function sendDocument(res, doc) {
   const { content, ...metadata } = doc;
   // version hashes the original content; resolved links/media are also live inputs.
   responses.json(res, 200, doc, { validate: true, key: JSON.stringify(metadata) });
@@ -500,7 +472,7 @@ const server = http.createServer(async (req, res) => {
       const doc = share && documents.read(share.relPath);
       if (!doc || !['GET', 'HEAD'].includes(req.method)) { sendJSON(res, 404, { error: '分享不存在或已取消' }); return; }
       if (!match[2]) { sendFile(req, res, path.join(PUBLIC_DIR, 'share.html')); return; }
-      if (match[2] === 'doc') { sendDocument(req, res, doc); return; }
+      if (match[2] === 'doc') { sendDocument(res, doc); return; }
       const asset = u.searchParams.get('path');
       const absolute = Object.values(doc.assets).includes(asset) ? safeResolve(VAULT, asset) : null;
       if (!absolute) { sendJSON(res, 404, { error: '图片不存在' }); return; }
@@ -527,7 +499,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/doc') {
         const doc = demo.read(u.searchParams.get('path') || '');
         if (!doc) { sendJSON(res, 404, { error: 'not found' }); return; }
-        sendDocument(req, res, doc); return;
+        sendDocument(res, doc); return;
       }
       if (p === '/api/search') {
         const q = (u.searchParams.get('q') || '').trim();
@@ -551,15 +523,16 @@ const server = http.createServer(async (req, res) => {
       // 网页端与既有调用方行为不变。
       const width = thumbnailWidth(u.searchParams.get('w'));
       const baseTag = responses.etag(st);
+      const key = width && thumbnailKey('cover', full, st, width);
       if (width) {
-        const thumbTag = baseTag.slice(0, -1) + '-thumb-v2-w' + width + '"';
+        const thumbTag = baseTag.slice(0, -1) + '-thumb-v3-w' + width + '"';
         const thumbHeaders = {
           'Content-Type': 'image/jpeg',
           'Cache-Control': 'private, no-cache',
           ETag: thumbTag,
         };
         // 命中内存或磁盘缩略图缓存时，直接走 304 或返回缩略图，跳过读取整篇 Markdown。
-        const cached = cachedCoverThumb(full, st, width);
+        const cached = cachedThumb(key);
         if (cached) {
           if (responses.fresh(req, thumbTag)) { res.writeHead(304, thumbHeaders); res.end(); return; }
           thumbHeaders['Content-Length'] = cached.length;
@@ -572,7 +545,7 @@ const server = http.createServer(async (req, res) => {
       const match = source?.match(/^data:(image\/(?:png|jpeg|gif|webp|avif|bmp));base64,(.+)$/);
       if (!match) { sendJSON(res, 404, { error: '封面不存在' }); return; }
 
-      let tag = width ? baseTag.slice(0, -1) + '-thumb-v2-w' + width + '"' : baseTag;
+      let tag = width ? baseTag.slice(0, -1) + '-thumb-v3-w' + width + '"' : baseTag;
       const headers = {
         'Content-Type': width ? 'image/jpeg' : match[1],
         // 私有缓存必须重新验证；相同 URL 的封面可能已被替换。
@@ -581,7 +554,7 @@ const server = http.createServer(async (req, res) => {
       };
       let body = null;
       if (width) {
-        try { body = await coverThumb(full, st, match[2], width); } catch { body = null; }
+        try { body = await renderThumb(key, width, () => Buffer.from(match[2], 'base64')); } catch { body = null; }
       }
       if (!body) {
         // sharp 未安装或解码失败时退回原图，并恢复真实 Content-Type。
@@ -602,8 +575,8 @@ const server = http.createServer(async (req, res) => {
         const expected = process.env.ATLAS_PUBLIC_URL || `http://${req.headers.host}`;
         if (req.headers.origin !== expected) { sendJSON(res, 403, { error: '请求来源无效' }); return; }
         try {
-          await shareMutation(async () => {
-            if (req.method === 'DELETE') await revokeShare(rel);
+          await shareMutation(() => {
+            if (req.method === 'DELETE') shares.revoke(rel);
             else {
               const doc = documents.read(rel);
               if (!doc) throw Error('文档已不存在');
@@ -703,7 +676,7 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        await shareMutation(() => revokeShare(relPosix));
+        await shareMutation(() => shares.revoke(relPosix));
         fs.renameSync(abs, dest);
       } catch { sendJSON(res, 500, { error: '删除失败，文档未改动' }); return; }
       sendJSON(res, 200, { ok: true, trash: path.relative(VAULT, dest).split(path.sep).join('/') });
@@ -724,21 +697,27 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/doc') {
       const rel = u.searchParams.get('path') || '';
       const abs = safeResolve(NOTES, rel);
-      if (!abs || !statOrNull(abs)) { sendJSON(res, 404, { error: 'not found' }); return; }
-      const st = fs.statSync(abs);
-      if (!st.isFile()) { sendJSON(res, 404, { error: 'not found' }); return; }
+      const st = abs && statOrNull(abs);
+      if (!st?.isFile()) { sendJSON(res, 404, { error: 'not found' }); return; }
       if (path.extname(abs).toLowerCase() === '.md') {
         const doc = documents.read(rel);
         if (!doc) { sendJSON(res, 404, { error: 'not found' }); return; }
-        sendDocument(req, res, doc); return;
+        sendDocument(res, doc); return;
       } else {
-        sendDocument(req, res, { relPath: rel, isMarkdown: false, mtime: st.mtimeMs, size: st.size });
+        sendDocument(res, { relPath: rel, isMarkdown: false, mtime: st.mtimeMs, size: st.size });
       }
       return;
     }
     if (p === '/api/search') {
       const q = (u.searchParams.get('q') || '').trim();
-      sendJSON(res, 200, { query: q, results: searchDocs(q) });
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      try {
+        const results = await knowledge.searchAsync(q, controller.signal);
+        if (!res.destroyed) sendJSON(res, 200, { query: q, results });
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      }
       return;
     }
     if (p.startsWith('/vendor/')) {
@@ -757,14 +736,15 @@ const server = http.createServer(async (req, res) => {
       // 图片可按宽度出缩略图。原图常常几百 KB，卡片封面只需要几百像素。
       const width = thumbnailWidth(u.searchParams.get('w'));
       if (width && ext !== '.svg' && IMAGE_EXT.test(ext)) {
-        const thumb = await fileThumb(abs, st, width).catch(() => null);
+        const key = thumbnailKey('file', abs, st, width);
+        const thumb = cachedThumb(key) || await renderThumb(key, width, () => abs).catch(() => null);
         if (thumb) {
           const base = responses.etag(st);
           const headers = {
             'Content-Type': 'image/jpeg',
             // 内容可缓存，使用 ETag 校验后再复用，避免同地址图片更新后滞留。
             'Cache-Control': 'private, no-cache',
-            ETag: base.slice(0, -1) + '-thumb-v2-w' + width + '"',
+            ETag: base.slice(0, -1) + '-thumb-v3-w' + width + '"',
           };
           if (responses.fresh(req, headers.ETag)) { res.writeHead(304, headers); res.end(); return; }
           headers['Content-Length'] = thumb.length;

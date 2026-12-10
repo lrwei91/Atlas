@@ -4,10 +4,11 @@
   "description": "",
   "main": "server.js",
   "scripts": {
-    "test": "node knowledge-test.js && node mcp-test.js && node local-share-test.js && node text-count-test.js && node link-test.js && node regression-test.js && node auth-test.js && node guest-test.js && node view-cache-test.js && node touch-layout-test.js",
-    "test:mcp": "node knowledge-test.js && node mcp-test.js",
+    "test": "node knowledge-test.js && node search-index-test.js && node mcp-test.js && node local-share-test.js && node text-count-test.js && node link-test.js && node regression-test.js && node auth-test.js && node guest-test.js && node view-cache-test.js && node touch-layout-test.js",
+    "test:mcp": "node knowledge-test.js && node search-index-test.js && node mcp-test.js",
     "check:mcp": "node mcp-check.js",
     "test:performance": "node performance-test.js",
+    "build:search-metadata": "node native/build-search-dir.js",
     "start": "node server.js",
     "start:mcp": "node mcp-server.js"
   },

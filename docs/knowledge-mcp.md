@@ -2,6 +2,10 @@
 
 Atlas 网页与独立 MCP 进程共用 `knowledge.js` 的检索实现、`documents.js` 的文档解析和 `note-cache.js` 的缓存策略；两个进程各有自己的内存缓存。MCP 读取服务器知识库，不改写 Markdown、同步配置、Atlas 登录或分享状态。
 
+macOS 和小端 Linux 上可运行 `npm run build:search-metadata` 启用目录批量校验。构建使用本机 C 编译器与当前 Node 安装中的头文件；下次启动 Web 或 MCP 时生效。每次搜索都会向文件系统获取最新元数据。macOS 使用目录批量属性接口；Linux 通过同一个目录文件描述符逐个核对 Markdown 文件的身份、大小和时间戳，减少路径解析和 JavaScript 调用。未构建模块或无法取得完整快照时，使用 Node 的通用校验。同一权限范围内、扫描开始前已到达的并发请求共享一次校验。可用 `ATLAS_SEARCH_METADATA=portable` 强制使用通用路径做对照。
+
+运行 `node search-storage-bench.js` 可在临时库中测量 400 篇未读长文的首次搜索、换词、内嵌图片解码，以及 4,001 个文件的状态校验。输出耗时单位为毫秒，`jsLstats` 为每轮从 JavaScript 发起的逐文件校验次数。设置 `ATLAS_BENCH_SOURCE` 可用同一脚本测量其他源码快照。
+
 ## 状态与边界
 
 - 当前服务为 `mcp-note.service`，源码位于 `/opt/personal-mcp/note`，正式端点为 `https://mcp.lrwei91.cn/note`。历史部署快照见 [2026-10-17 验收记录](mcp-deployment-2026-10-17.md)。

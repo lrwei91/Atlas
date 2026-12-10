@@ -22,6 +22,7 @@ const { performance } = require('node:perf_hooks');
   }
   fs.writeFileSync(path.join(notes, 'direct.md'), '# Direct\n![](../resources/nested/image-0.png)');
   fs.writeFileSync(path.join(notes, 'fallback.md'), '# Fallback\n![[image-0.png]]');
+  const launch = performance.now();
   const child = spawn(process.execPath, [path.join(source, 'server.js')], {
     env: { ...process.env, PORT: '0', ATLAS_VAULT: vault, ATLAS_STATE_DIR: state, ATLAS_PUBLIC_URL: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -36,6 +37,7 @@ const { performance } = require('node:perf_hooks');
       });
       child.once('exit', code => { clearTimeout(timer); reject(Error('Server exited ' + code)); });
     });
+    const startupMs = performance.now() - launch;
     const setup = await fetch(base + '/auth/setup', {
       method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: 'admin', password: 'fixture-passphrase-123', setupToken: fs.readFileSync(path.join(state, 'setup-token'), 'utf8') }),
@@ -47,15 +49,31 @@ const { performance } = require('node:perf_hooks');
       assert.equal(response.status, 200);
       return response.json();
     }
-    const medians = {};
-    for (const [label, route] of Object.entries({ cards: '/api/cards', search: '/api/search?q=searchable', textDoc: '/api/doc?path=note-0.md', directImage: '/api/doc?path=direct.md', fallbackImage: '/api/doc?path=fallback.md' })) {
-      await get(route);
+    const firstCardsStart = performance.now();
+    assert.equal((await get('/api/cards')).cards.length, 502);
+    const firstCardsMs = performance.now() - firstCardsStart;
+    console.log('Local startup and first cards ms (excluding account setup):', JSON.stringify({
+      startup: Number(startupMs.toFixed(2)), firstCards: Number(firstCardsMs.toFixed(2)),
+      total: Number((startupMs + firstCardsMs).toFixed(2)),
+    }));
+    const firstSearchStart = performance.now();
+    assert.equal((await get('/api/search?q=searchable')).results.length, 500);
+    const firstSearchMs = performance.now() - firstSearchStart;
+    console.log('Catalog first search ms:', firstSearchMs.toFixed(2));
+    console.log('Startup + first cards + first search ms:', (startupMs + firstCardsMs + firstSearchMs).toFixed(2));
+    async function medianMs(work) {
+      await work();
       const samples = [];
       for (let i = 0; i < 9; i++) {
-        const start = performance.now(); await get(route); samples.push(performance.now() - start);
+        const start = performance.now();
+        await work();
+        samples.push(performance.now() - start);
       }
-      samples.sort((a, b) => a - b);
-      medians[label] = Number(samples[4].toFixed(2));
+      return Number(samples.sort((a, b) => a - b)[4].toFixed(2));
+    }
+    const medians = {};
+    for (const [label, route] of Object.entries({ tree: '/api/tree', cards: '/api/cards', search: '/api/search?q=searchable', textDoc: '/api/doc?path=note-0.md', directImage: '/api/doc?path=direct.md', fallbackImage: '/api/doc?path=fallback.md' })) {
+      medians[label] = await medianMs(() => get(route));
     }
     console.log('Median local HTTP ms (502 notes, 500 images):', JSON.stringify(medians));
     if (inlineCover) console.log('Cards JSON bytes (260 embedded covers):', Buffer.byteLength(JSON.stringify(await get('/api/cards'))));
@@ -109,6 +127,60 @@ const { performance } = require('node:perf_hooks');
     fs.unlinkSync(path.join(vault, 'resources', 'duplicate', 'image-0.png'));
     assert.equal((await get('/api/doc?path=fallback.md')).assets['image-0.png'], 'resources/nested/image-0.png');
     console.log('PASS: external edits, atomic replace, rename, deletion, additions, online save/trash, live image resolution');
+
+    // A reader revisiting an unchanged note with an 8 MiB inline image payload.
+    const bigPath = path.join(notes, 'large.md');
+    fs.writeFileSync(bigPath, '# Large\n![](data:image/png;base64,' + 'A'.repeat(8 * 1024 * 1024) + ')');
+    const route = base + '/api/doc?path=large.md';
+    const first = await fetch(route, { headers: { Cookie: cookie } });
+    assert.equal(first.status, 200);
+    const tag = first.headers.get('etag');
+    assert.ok(tag);
+    await first.arrayBuffer();
+    const revalidate = await medianMs(async () => {
+      const response = await fetch(route, { headers: { Cookie: cookie, 'If-None-Match': tag } });
+      assert.equal(response.status, 304);
+      assert.equal((await response.arrayBuffer()).byteLength, 0);
+    });
+    console.log('Median local HTTP ms (8 MiB inline payload, 304):', revalidate);
+
+    // Exceed the default 32 MiB search-text cache without touching the user's vault.
+    const research = path.join(notes, 'research');
+    fs.mkdirSync(research);
+    for (let i = 0; i < 400; i++) {
+      const lines = Array.from({ length: 520 }, (_, j) =>
+        `第${j}段 项目记录：复核文档、数据质量和检索结果。record-${(i * 31 + j) % 997}`);
+      fs.writeFileSync(path.join(research, i + '.md'), [`# 检索样本 ${i}`, ...lines, `索引编号[${i}]`].join('\n'));
+    }
+    async function query(text, expected) {
+      const { results } = await get('/api/search?q=' + encodeURIComponent(text));
+      assert.equal(results.length, expected);
+    }
+    const cold = performance.now();
+    await query('检索样本', 400);
+    const coldSearch = Number((performance.now() - cold).toFixed(2));
+    let sequence = 0;
+    const repeated = await medianMs(() => query('检索样本', 400));
+    const rare = await medianMs(() => query(`索引编号[${sequence++}]`, 1));
+    const absent = await medianMs(() => query(`没有命中的关键字${sequence++}`, 0));
+    const concurrent = await medianMs(() => Promise.all(Array.from({ length: 8 }, (_, i) =>
+      query(`索引编号[${i}]`, 1))));
+    console.log('Search HTTP ms (400 added long notes; index initially cold):', JSON.stringify({
+      first: coldSearch, repeated, rare, absent, concurrent,
+    }));
+
+    // Same-size categories: selecting one should not enumerate its 99 siblings.
+    for (let d = 0; d < 100; d++) {
+      const dir = path.join(notes, 'categories', 'group-' + d);
+      fs.mkdirSync(dir, { recursive: true });
+      for (let n = 0; n < 50; n++) fs.writeFileSync(path.join(dir, n + '.md'), '# Fixture');
+    }
+    const selected = await medianMs(async () => {
+      const { cards } = await get('/api/cards?dir=categories/group-7');
+      assert.equal(cards.length, 50);
+      assert.ok(cards.every(card => card.dir === 'categories/group-7'));
+    });
+    console.log('Median local HTTP ms (50 cards in one of 100 categories):', selected);
 
     const { JSDOM } = require('jsdom');
     const page = fs.readFileSync(path.join(source, 'public', 'index.html'), 'utf8');

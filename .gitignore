@@ -25,3 +25,6 @@ DerivedData/
 # iOS App 仅在本地维护
 /ios/
 /docs/ios-app-playbook.md
+
+# Locally compiled optional search metadata accelerator
+/native/build/

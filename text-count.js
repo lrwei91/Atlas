@@ -17,6 +17,11 @@ const SKIP_TEXT_TAGS = new Set([
 ]);
 const SKIP_TEXT_SELECTOR = [...SKIP_TEXT_TAGS].join(',');
 
+// Count one code point per surrogate pair without allocating an array per document.
+function visibleLength(text) {
+  return text.replace(/\s+/g, '').replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, 'x').length;
+}
+
 // Single-pass Markdown -> HTML5 fragment analysis for both cover extraction and
 // visible character counting. Large base64 payloads are substituted before
 // Markdown/HTML parsing so multi-megabyte embedded images never stall the parser.
@@ -73,7 +78,7 @@ function analyze(content, { needCovers = true } = {}) {
     walk(fragment, false);
     let text = texts.join('');
     if (restoreRe && text.includes(token)) text = text.replace(restoreRe, '');
-    return { chars: Array.from(text.replace(/\s/g, '')).length, coverSources };
+    return { chars: visibleLength(text), coverSources };
   }
 
   const JSDOM = getJSDOM();
@@ -90,7 +95,7 @@ function analyze(content, { needCovers = true } = {}) {
   fragment.querySelectorAll(SKIP_TEXT_SELECTOR).forEach(el => el.remove());
   let text = fragment.textContent;
   if (restoreRe && text.includes(token)) text = text.replace(restoreRe, '');
-  return { chars: Array.from(text.replace(/\s/g, '')).length, coverSources };
+  return { chars: visibleLength(text), coverSources };
 }
 
 // Count visible body characters, including punctuation and code, excluding

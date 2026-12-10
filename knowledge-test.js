@@ -14,6 +14,9 @@ try {
   fs.symlinkSync(path.join(tmp, 'notes/私人/秘密.md'), path.join(tmp, 'notes/技术/捷径.md'));
   const createKnowledge = require('./knowledge');
   const kb = createKnowledge(tmp, { roots: ['技术'] });
+  assert.deepEqual(kb.list('技术/子目录/'), ['技术/子目录/第二.md']);
+  assert.deepEqual(kb.list('技术/中文.md'), ['技术/中文.md']);
+  assert.deepEqual(kb.list('私人'), []);
   const hits = kb.search('服务器 同步');
   assert.equal(hits.length, 2, 'search must filter hidden files, symlinks and other scopes');
   assert.ok(hits.every(hit => hit.relPath.startsWith('技术/')));
